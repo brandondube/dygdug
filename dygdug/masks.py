@@ -107,7 +107,9 @@ class Pupil:
     @classmethod
     def circle(cls, Dpup, Npup):
         dx = Dpup / Npup
-        data = _geometry_factory(geometry.truecircle, N=Npup, dx=dx, radius=Dpup / 2)
+        x, y = coordinates.make_xy_grid(Npup, dx=dx)
+        r = np.hypot(x, y)
+        data = geometry.antialias(geometry.circle_sdf(Dpup / 2, r), dx)
         return cls(data=data, dx=dx)
 
     @classmethod
@@ -136,8 +138,8 @@ class Pupil:
         x, y = coordinates.make_xy_grid(Npup, dx=dx)
         r = np.hypot(x, y)
 
-        inner_circle = geometry.truecircle(inner_radius, r)
-        outer_circle = geometry.truecircle(outer_radius, r)
+        inner_circle = geometry.antialias(geometry.circle_sdf(inner_radius, r), dx)
+        outer_circle = geometry.antialias(geometry.circle_sdf(outer_radius, r), dx)
         data = outer_circle * (1 - inner_circle)
 
         return cls(data=data, dx=dx)

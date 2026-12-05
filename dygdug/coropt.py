@@ -20,7 +20,6 @@ from dygdug.cost_functions import (
 )
 from dygdug.masks import FPM, Pupil
 
-
 class VariablePupil(Pupil):
     """A Pupil whose active pixels can be updated from a flat parameter vector.
 
@@ -38,16 +37,31 @@ class VariablePupil(Pupil):
         (``exp(1j·φ)``), which sets ``Coronagraph.PUPIL_IS_COMPLEX = True``.
     """
 
-    def __init__(self, data, dx, mode="amplitude"):
+    def __init__(self, data, dx, mode="amplitude", symmetry=None):
         if mode not in ("amplitude", "phase"):
             raise ValueError(f"mode must be 'amplitude' or 'phase', got {mode!r}")
+
+        if symmetry not in (None, "mirror", "quadrant"):
+            raise ValueError(f"symmetry must be 'mirror', 'quadrant', or None, got {symmetry}")
 
         # Capture the active region before any optimization updates.  Some
         # geometries (e.g. CompositeHexagonalAperture.amp) are boolean; keep
         # the mask binary, but cast the stored pupil to a continuous dtype.
         self.mask = data == 1
+
+        # Modify self.mask to support symmetry at __init__, rather than
+        # checking every time in self.update(x)
+        self.symmetry = symmetry
+        if self.symmetry == "mirror":
+            self.mask[:,self.mask.shape[0] // 2:] = 0
+        elif self.symmetry == "quadrant":
+            half = self.mask.shape[0] // 2
+            self.mask[half:, :] = 0
+            self.mask[:, half:] = 0
+        
         self._mask_idx = np.flatnonzero(self.mask.ravel())
         self._n_params = int(self._mask_idx.size)
+
         if mode == "phase":
             # Cast to complex so Coronagraph.PUPIL_IS_COMPLEX is set correctly.
             data = data.astype(complex)
@@ -68,14 +82,31 @@ class VariablePupil(Pupil):
         Parameters
         ----------
         x : array_like
-            1-D array of length ``self.mask.sum()``.
+            1-D array of length ``self.mask.sum()``. If self.symmetry !=
+            None, then x is assumed to be the first half or quarter of
+            the array. These are mirrored over the appropriate axes.
+
             *Amplitude mode*: real transmission values written directly.
             *Phase mode*: real phase values φ; stored as ``exp(1j·φ)``.
         """
+
         if self.mode == "phase":
             self.data[self.mask] = np.exp(1j * x)
         else:
             self.data[self.mask] = x
+
+        # apply symmetry conditions: copy the active half/quadrant's values
+        # into the zeroed-out mirror region (reversed slices are views, so
+        # this allocates no extra arrays -- only the destination is written).
+        if self.symmetry == "mirror":
+            half = self.mask.shape[0] // 2
+            self.data[:, half:] = self.data[:, :half][:, ::-1]
+        elif self.symmetry == "quadrant":
+            half = self.mask.shape[0] // 2
+            top_left = self.data[:half, :half]
+            self.data[:half, half:] = top_left[:, ::-1]
+            self.data[half:, :half] = top_left[::-1, :]
+            self.data[half:, half:] = top_left[::-1, ::-1]
 
     # ------------------------------------------------------------------
     # Classmethods — thin wrappers that add the *mode* parameter
@@ -86,24 +117,14 @@ class VariablePupil(Pupil):
     # to construct the geometry themselves.
 
     @classmethod
-    def circle(cls, Dpup, Npup, mode="amplitude"):
-        if mode not in ("amplitude", "phase"):
-            raise ValueError(f"mode must be 'amplitude' or 'phase', got {mode!r}")
+    def circle(cls, Dpup, Npup, mode="amplitude", symmetry=None):
         inst = super().circle(Dpup, Npup)
-        if mode == "phase":
-            inst.data = inst.data.astype(complex)
-            inst.mode = "phase"
-        return inst
+        return cls(data=inst.data, dx=inst.dx, mode=mode, symmetry=symmetry)
 
     @classmethod
-    def annular(cls, Dpup, Npup, inner_radius, outer_radius, mode="amplitude"):
-        if mode not in ("amplitude", "phase"):
-            raise ValueError(f"mode must be 'amplitude' or 'phase', got {mode!r}")
+    def annular(cls, Dpup, Npup, inner_radius, outer_radius, mode="amplitude", symmetry=None):
         inst = super().annular(Dpup, Npup, inner_radius, outer_radius)
-        if mode == "phase":
-            inst.data = inst.data.astype(complex)
-            inst.mode = "phase"
-        return inst
+        return cls(data=inst.data, dx=inst.dx, mode=mode, symmetry=symmetry)
 
     @classmethod
     def hexagonal_segmented(
@@ -116,9 +137,8 @@ class VariablePupil(Pupil):
         segment_angle=90,
         exclude=(),
         mode="amplitude",
+        symmetry=None,
     ):
-        if mode not in ("amplitude", "phase"):
-            raise ValueError(f"mode must be 'amplitude' or 'phase', got {mode!r}")
         inst = super().hexagonal_segmented(
             Dpup,
             Npup,
@@ -128,10 +148,7 @@ class VariablePupil(Pupil):
             segment_angle=segment_angle,
             exclude=exclude,
         )
-        if mode == "phase":
-            inst.data = inst.data.astype(complex)
-            inst.mode = "phase"
-        return inst
+        return cls(data=inst.data, dx=inst.dx, mode=mode, symmetry=symmetry)
 
 
 class VariableFPM(FPM):
@@ -212,7 +229,7 @@ class VariableLyotStop(Pupil):
         dx = Dpup / Npup
         x, y = coordinates.make_xy_grid(Npup, dx=dx)
         r = np.hypot(x, y)
-        data = geometry.truecircle(outer_radius, r)
+        data = geometry.antialias(geometry.circle_sdf(outer_radius, r), dx)
         return cls(data=data, dx=dx, r=r, annular=False)
 
     @classmethod
@@ -233,8 +250,8 @@ class VariableLyotStop(Pupil):
         dx = Dpup / Npup
         x, y = coordinates.make_xy_grid(Npup, dx=dx)
         r = np.hypot(x, y)
-        data = geometry.truecircle(outer_radius, r) * (
-            1 - geometry.truecircle(inner_radius, r)
+        data = geometry.antialias(geometry.circle_sdf(outer_radius, r), dx) * (
+            1 - geometry.antialias(geometry.circle_sdf(inner_radius, r), dx)
         )
         return cls(data=data, dx=dx, r=r, annular=True)
 
@@ -254,11 +271,11 @@ class VariableLyotStop(Pupil):
         """
         if self._annular:
             inner_r, outer_r = x
-            self.data = geometry.truecircle(outer_r, self._r) * (
-                1 - geometry.truecircle(inner_r, self._r)
+            self.data = geometry.antialias(geometry.circle_sdf(outer_r, self._r), self.dx) * (
+                1 - geometry.antialias(geometry.circle_sdf(inner_r, self._r), self.dx)
             )
         else:
-            self.data = geometry.truecircle(x[0], self._r)
+            self.data = geometry.antialias(geometry.circle_sdf(x[0], self._r), self.dx)
 
 
 class ThroughputOptimizer:
@@ -361,19 +378,19 @@ class CoronagraphOptimizer:
     def __init__(self, dark_hole, coro, wvl, weights=None,
                  cost=MeanSquaredErrorQuadratic):
         # Accept 0/1 mask arrays, but always index with a boolean mask.
-        # Integer masks would otherwise trigger NumPy advanced indexing.
         self.dh = np.asarray(dark_hole).astype(bool)
         self.coro = coro
 
         # Accept a scalar or a sequence of wavelengths.
         self.wvl = [wvl] if np.ndim(wvl) == 0 else list(wvl)
 
-        # One-time backend sync (see AugmentedLagrangian): keep the inner
-        # forward/reverse loop entirely on the active prysm backend.  No-op on CPU.
+        # One-time backend sync keep the forward/reverse loop entirely
+        # on the active prysm backend.  No-op on CPU.
         sync_coronagraph(coro, self.wvl)
 
         # Accept the cost-function class or an already-constructed instance.
         self.cost_fn = cost() if isinstance(cost, type) else cost
+
         # Domain decides whether the cost consumes intensity |E|^2 or the
         # complex field E directly (see dygdug.cost_functions).  Unmarked costs
         # are treated as intensity for backward compatibility.
@@ -383,12 +400,7 @@ class CoronagraphOptimizer:
                 f"cost domain must be 'intensity' or 'field', got {self.cost_domain!r}"
             )
 
-        # Spectral weights.  These are *intensity* weights -- the cost sums
-        # per-wavelength intensities, so a weight scales that wavelength's
-        # contribution directly.  (Note the contrast with the sqrt-photon
-        # E-field weights used by the broadband models in dygdug._models.)
-        # A PolychromaticExecutor's weights are adopted when this optimizer
-        # was handed that bank's wavelength list.
+        # Spectral weights.  These are *intensity* weights 
         if weights is None:
             bank_wvl = getattr(coro.executor, "wavelengths", None)
             bank_w = getattr(coro.executor, "weights", None)
@@ -408,17 +420,11 @@ class CoronagraphOptimizer:
             )
         if not bool(onp.all(weights >= 0)) or weights.sum() <= 0:
             raise ValueError("weights must be non-negative with a positive sum")
+        
         # Normalized so a weighted cost stays comparable to a monochromatic one.
         self.weights = weights / weights.sum()
 
-        # Per-wavelength contrast normalization: the peak of that wavelength's
-        # direct (no-FPM) PSF.  An executor bakes a 1/lambda into its norm, so
-        # the direct peak intensity scales as 1/lambda^2; without dividing it
-        # out, the blue end of a band would dominate the summed cost by that
-        # factor alone, and a cost ``target`` (an absolute contrast) would not
-        # mean the same thing at each wavelength.  Evaluated once from the
-        # pupil's current state -- over an optimization the direct peak tracks
-        # throughput at the ~10% level, negligible for cost scaling.
+        # Per-wavelength contrast normalization 
         self._normalization = onp.empty(len(self.wvl))
         for iw, wvl_ in enumerate(self.wvl):
             E_direct = self.coro.forward(wvl_, include_fpm=False)

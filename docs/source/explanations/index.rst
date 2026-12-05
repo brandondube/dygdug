@@ -5,3 +5,5 @@ Background and discussion of the concepts and design behind dygdug. This section
 
 .. toctree::
    :maxdepth: 1
+
+   LinprogBenchmark.ipynb
